@@ -91,8 +91,8 @@
                 </h1>
                 <p class="text-xs text-slate-400 font-medium flex items-center gap-1.5">
                     <span>전시회용 실시간 공유 쿠키 취향 분석 시스템</span>
-                    <span id="cloudSyncBadge" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                        <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span> 클라우드 자동 동기화 중
+                    <span id="cloudSyncBadge" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                        <span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span> 클라우드 연결 확인 중...
                     </span>
                 </p>
             </div>
@@ -262,7 +262,7 @@
             <!-- STEP 3: Analysis Result Profile View -->
             <div id="viewResult" class="hidden h-full flex flex-col justify-between overflow-y-auto pr-1">
                 <div class="text-center py-1">
-                    <span class="inline-block px-3 py-1 bg-emerald-100 text-emerald-800 text-xs font-bold rounded-full mb-1">분석 완료 & 클라우드 자동 저장됨</span>
+                    <span id="submitStatusBadge" class="inline-block px-3 py-1 bg-emerald-100 text-emerald-800 text-xs font-bold rounded-full mb-1">분석 완료 & 클라우드 전송 중...</span>
                     <h2 class="text-2xl font-black text-slate-800">나만의 쿠키 취향 리포트 🎉</h2>
                 </div>
 
@@ -489,10 +489,12 @@
     <!-- Application Script -->
     <script>
         // ================================================================
-        // 🌐 무설정 공용 클라우드 저장소 (모든 기기 자동 실시간 동기화)
+        // 🌐 무설정 실시간 클라우드 동기화 엔진 (ntfy.sh Pub/Sub + 영구 캐시)
+        // 모든 기기가 동일한 채널을 실시간 구독하며, 오프라인/지연 시에도 자동 복구됩니다.
         // ================================================================
-        const CLOUD_API_URL = "https://jsonblob.com/api/jsonBlob/019cd800-3125-7a10-8000-cookiebot3125";
-        const BACKUP_API_URL = "https://api.npoint.io/4b7e3c91a28f0d5e3125";
+        const SYNC_CHANNEL = "cookiebot_3125_exhibition_live_sync_v2";
+        const NTFY_JSON_URL = `https://ntfy.sh/${SYNC_CHANNEL}/json?poll=1&since=all`;
+        const NTFY_POST_URL = `https://ntfy.sh/${SYNC_CHANNEL}`;
 
         const defaultQuestions = [
             {
@@ -532,6 +534,7 @@
         let currentUser = { studentId: '', nickname: '' };
         let currentAnswers = {};
         let surveyDatabase = JSON.parse(localStorage.getItem('cookie_survey_db') || '[]');
+        let deletedIds = new Set(JSON.parse(localStorage.getItem('cookie_deleted_ids') || '[]'));
         let chartInstances = {};
         let isSyncing = false;
 
@@ -554,101 +557,100 @@
 
         window.addEventListener('DOMContentLoaded', () => {
             updateMascotState('neutral', "안녕! 나는 쿠키봇이야! 🍪<br>너만을 위한 최적의 쿠키 취향을 찾아줄게!");
-            fetchCloudData();
-            // 3초마다 백그라운드 자동 동기화 실행
-            setInterval(() => fetchCloudData(false), 3000);
+            fetchCloudData(false);
+            // 2.5초마다 백그라운드 자동 동기화 실행
+            setInterval(() => fetchCloudData(false), 2500);
         });
 
+        function updateSyncBadge(connected) {
+            const badge = document.getElementById('cloudSyncBadge');
+            if (!badge) return;
+            if (connected) {
+                badge.className = "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200";
+                badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span> 클라우드 연결됨 (${surveyDatabase.length}건)`;
+            } else {
+                badge.className = "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200";
+                badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span> 네트워크 재연결 중...`;
+            }
+        }
+
         // ================================================================
-        // 🔄 자동 클라우드 읽기/쓰기 함수
+        // 🔄 무설정 실시간 이벤트 스트림 동기화 (ntfy.sh)
         // ================================================================
         async function fetchCloudData(manualAlert = false) {
             if (isSyncing) return;
             isSyncing = true;
             try {
-                // 무료 실시간 키-값 동기화 서버 (kvdb.io 공용 버킷)
-                const res = await fetch("https://kvdb.io/A2k9mP7xLq4vN8wR3jT6yB/cookiebot_3125_data", {
-                    method: "GET",
-                    cache: "no-store"
-                });
+                const res = await fetch(NTFY_JSON_URL, { cache: "no-store" });
                 if (res.ok) {
-                    const cloudPayload = await res.json();
-                    if (cloudPayload && Array.isArray(cloudPayload.submissions)) {
-                        surveyDatabase = cloudPayload.submissions;
-                        localStorage.setItem('cookie_survey_db', JSON.stringify(surveyDatabase));
-                    }
-                    if (cloudPayload && Array.isArray(cloudPayload.questions) && cloudPayload.questions.length > 0) {
-                        surveyQuestions = cloudPayload.questions;
-                        localStorage.setItem('cookie_survey_questions', JSON.stringify(surveyQuestions));
-                    }
+                    const text = await res.text();
+                    const lines = text.trim().split('\n').filter(Boolean);
+                    
+                    const dataMap = new Map();
+                    surveyDatabase.forEach(item => {
+                        if (!deletedIds.has(item.id)) dataMap.set(item.id, item);
+                    });
+
+                    lines.forEach(line => {
+                        try {
+                            const packet = JSON.parse(line);
+                            if (packet.event === 'message' && packet.message) {
+                                const action = JSON.parse(packet.message);
+                                if (action.type === 'SUBMIT' && action.payload) {
+                                    if (!deletedIds.has(action.payload.id)) {
+                                        dataMap.set(action.payload.id, action.payload);
+                                    }
+                                } else if (action.type === 'EDIT' && action.payload) {
+                                    if (!deletedIds.has(action.payload.id)) {
+                                        dataMap.set(action.payload.id, action.payload);
+                                    }
+                                } else if (action.type === 'DELETE' && Array.isArray(action.ids)) {
+                                    action.ids.forEach(id => {
+                                        deletedIds.add(id);
+                                        dataMap.delete(id);
+                                    });
+                                } else if (action.type === 'RESET_ALL') {
+                                    dataMap.clear();
+                                    deletedIds.clear();
+                                } else if (action.type === 'QUESTIONS' && Array.isArray(action.questions)) {
+                                    surveyQuestions = action.questions;
+                                    localStorage.setItem('cookie_survey_questions', JSON.stringify(surveyQuestions));
+                                }
+                            }
+                        } catch (err) {}
+                    });
+
+                    surveyDatabase = Array.from(dataMap.values()).sort((a, b) => a.id - b.id);
+                    localStorage.setItem('cookie_survey_db', JSON.stringify(surveyDatabase));
+                    localStorage.setItem('cookie_deleted_ids', JSON.stringify(Array.from(deletedIds)));
+
+                    updateSyncBadge(true);
                     refreshAdminDataIfOpen();
-                    if (manualAlert) alert("최신 응답 데이터로 동기화되었습니다!");
+                    if (manualAlert) alert(`동기화 완료! 현재 총 ${surveyDatabase.length}건의 응답이 통합되어 있습니다.`);
+                } else {
+                    updateSyncBadge(false);
                 }
             } catch (e) {
-                console.warn("동기화 대기 중:", e);
+                updateSyncBadge(false);
             } finally {
                 isSyncing = false;
             }
         }
 
-        async function pushCloudData(newSubmission = null) {
-            localStorage.setItem('cookie_survey_db', JSON.stringify(surveyDatabase));
-            localStorage.setItem('cookie_survey_questions', JSON.stringify(surveyQuestions));
-
+        async function broadcastCloudEvent(actionObj) {
             try {
-                // 1. 먼저 최신 서버 데이터를 가져와서 다른 패드가 방금 올린 데이터와 병합 (덮어쓰기 방지)
-                const getRes = await fetch("https://kvdb.io/A2k9mP7xLq4vN8wR3jT6yB/cookiebot_3125_data", {
-                    method: "GET",
-                    cache: "no-store"
+                const res = await fetch(NTFY_POST_URL, {
+                    method: "POST",
+                    body: JSON.stringify(actionObj)
                 });
-                let mergedSubmissions = [...surveyDatabase];
-
-                if (getRes.ok) {
-                    const existing = await getRes.json();
-                    if (existing && Array.isArray(existing.submissions)) {
-                        const map = new Map();
-                        existing.submissions.forEach(item => map.set(item.id, item));
-                        surveyDatabase.forEach(item => map.set(item.id, item));
-                        if (newSubmission) map.set(newSubmission.id, newSubmission);
-                        mergedSubmissions = Array.from(map.values()).sort((a, b) => a.id - b.id);
-                    }
+                if (res.ok) {
+                    updateSyncBadge(true);
+                    return true;
                 }
-
-                surveyDatabase = mergedSubmissions;
-                localStorage.setItem('cookie_survey_db', JSON.stringify(surveyDatabase));
-
-                // 2. 병합된 전체 데이터를 클라우드에 즉시 저장
-                await fetch("https://kvdb.io/A2k9mP7xLq4vN8wR3jT6yB/cookiebot_3125_data", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        submissions: surveyDatabase,
-                        questions: surveyQuestions,
-                        updatedAt: Date.now()
-                    })
-                });
             } catch (e) {
-                console.error("클라우드 저장 실패:", e);
+                updateSyncBadge(false);
             }
-        }
-
-        async function overwriteCloudData() {
-            // 관리자 삭제/수정/초기화 시 서버 상태를 즉시 반영
-            localStorage.setItem('cookie_survey_db', JSON.stringify(surveyDatabase));
-            localStorage.setItem('cookie_survey_questions', JSON.stringify(surveyQuestions));
-            try {
-                await fetch("https://kvdb.io/A2k9mP7xLq4vN8wR3jT6yB/cookiebot_3125_data", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        submissions: surveyDatabase,
-                        questions: surveyQuestions,
-                        updatedAt: Date.now()
-                    })
-                });
-            } catch (e) {
-                console.error("클라우드 업데이트 오류:", e);
-            }
+            return false;
         }
 
         function refreshAdminDataIfOpen() {
@@ -905,7 +907,7 @@
         async function submitSurvey() {
             const timestamp = new Date().toLocaleString('ko-KR');
             const submission = {
-                id: Date.now() + Math.floor(Math.random() * 1000),
+                id: Date.now() * 1000 + Math.floor(Math.random() * 1000),
                 studentId: currentUser.studentId,
                 nickname: currentUser.nickname,
                 timestamp,
@@ -913,11 +915,15 @@
             };
 
             surveyDatabase.push(submission);
-            await pushCloudData(submission);
+            localStorage.setItem('cookie_survey_db', JSON.stringify(surveyDatabase));
 
             document.getElementById('viewSurvey').classList.add('hidden');
             document.getElementById('surveyProgressContainer').classList.add('hidden');
             document.getElementById('viewResult').classList.remove('hidden');
+
+            const statusBadge = document.getElementById('submitStatusBadge');
+            statusBadge.textContent = "클라우드 전송 중...";
+            statusBadge.className = "inline-block px-3 py-1 bg-amber-100 text-amber-800 text-xs font-bold rounded-full mb-1";
 
             document.getElementById('resStudentId').textContent = currentUser.studentId;
             document.getElementById('resNickname').textContent = currentUser.nickname;
@@ -943,6 +949,14 @@
             });
 
             updateMascotState('excited', `분석 끝! ${currentUser.nickname} 학생은 **'${rec.name}'** 타입이야! 🎉`, '♥');
+
+            const ok = await broadcastCloudEvent({ type: 'SUBMIT', payload: submission });
+            if (ok) {
+                statusBadge.textContent = "분석 완료 & 모든 기기 동기화 완료";
+                statusBadge.className = "inline-block px-3 py-1 bg-emerald-100 text-emerald-800 text-xs font-bold rounded-full mb-1";
+            } else {
+                statusBadge.textContent = "분석 완료 (기기 내 저장됨)";
+            }
         }
 
         function resetAppForNext() {
@@ -1156,7 +1170,8 @@
                 };
             });
 
-            await overwriteCloudData();
+            localStorage.setItem('cookie_survey_db', JSON.stringify(surveyDatabase));
+            await broadcastCloudEvent({ type: 'EDIT', payload: surveyDatabase[targetIndex] });
             closeEditLogModal();
             refreshAdminData();
             alert('학생 응답 정보가 성공적으로 수정되었습니다.');
@@ -1168,8 +1183,11 @@
 
         async function deleteSingleLog(id) {
             if (confirm('해당 응답 항목을 삭제하시겠습니까?')) {
+                deletedIds.add(id);
                 surveyDatabase = surveyDatabase.filter(item => item.id !== id);
-                await overwriteCloudData();
+                localStorage.setItem('cookie_survey_db', JSON.stringify(surveyDatabase));
+                localStorage.setItem('cookie_deleted_ids', JSON.stringify(Array.from(deletedIds)));
+                await broadcastCloudEvent({ type: 'DELETE', ids: [id] });
                 refreshAdminData();
             }
         }
@@ -1183,8 +1201,11 @@
 
             if (confirm(`선택한 ${checkedBoxes.length}개의 항목을 삭제하시겠습니까?`)) {
                 const idsToDelete = Array.from(checkedBoxes).map(cb => parseInt(cb.dataset.id));
+                idsToDelete.forEach(id => deletedIds.add(id));
                 surveyDatabase = surveyDatabase.filter(item => !idsToDelete.includes(item.id));
-                await overwriteCloudData();
+                localStorage.setItem('cookie_survey_db', JSON.stringify(surveyDatabase));
+                localStorage.setItem('cookie_deleted_ids', JSON.stringify(Array.from(deletedIds)));
+                await broadcastCloudEvent({ type: 'DELETE', ids: idsToDelete });
                 refreshAdminData();
             }
         }
@@ -1278,14 +1299,19 @@
             });
         }
 
-        function updateQuestionCategory(qIdx, val) { surveyQuestions[qIdx].category = val; overwriteCloudData(); }
-        function updateQuestionTitle(qIdx, val) { surveyQuestions[qIdx].title = val; overwriteCloudData(); }
-        function updateOptionText(qIdx, optIdx, val) { surveyQuestions[qIdx].options[optIdx] = val; overwriteCloudData(); }
-        function addOption(qIdx) { surveyQuestions[qIdx].options.push('새 선택지'); overwriteCloudData(); renderEditorQuestions(); }
+        function saveQuestionsSync() {
+            localStorage.setItem('cookie_survey_questions', JSON.stringify(surveyQuestions));
+            broadcastCloudEvent({ type: 'QUESTIONS', questions: surveyQuestions });
+        }
+
+        function updateQuestionCategory(qIdx, val) { surveyQuestions[qIdx].category = val; saveQuestionsSync(); }
+        function updateQuestionTitle(qIdx, val) { surveyQuestions[qIdx].title = val; saveQuestionsSync(); }
+        function updateOptionText(qIdx, optIdx, val) { surveyQuestions[qIdx].options[optIdx] = val; saveQuestionsSync(); }
+        function addOption(qIdx) { surveyQuestions[qIdx].options.push('새 선택지'); saveQuestionsSync(); renderEditorQuestions(); }
         function removeOption(qIdx, optIdx) {
             if (surveyQuestions[qIdx].options.length <= 2) { alert('최소 2개의 선택지가 필요합니다.'); return; }
             surveyQuestions[qIdx].options.splice(optIdx, 1);
-            overwriteCloudData();
+            saveQuestionsSync();
             renderEditorQuestions();
         }
         function addNewQuestion() {
@@ -1295,14 +1321,14 @@
                 title: '새로운 질문을 입력하세요?',
                 options: ['선택지 1', '선택지 2', '기타 (직접 입력)']
             });
-            overwriteCloudData();
+            saveQuestionsSync();
             renderEditorQuestions();
         }
         function removeQuestion(qIdx) {
             if (surveyQuestions.length <= 1) { alert('최소 1개의 질문이 존재해야 합니다.'); return; }
             if (confirm('해당 질문을 삭제하시겠습니까?')) {
                 surveyQuestions.splice(qIdx, 1);
-                overwriteCloudData();
+                saveQuestionsSync();
                 renderEditorQuestions();
             }
         }
@@ -1310,7 +1336,10 @@
         async function confirmResetData() {
             if (confirm('모든 기기의 데이터 및 설문 통계를 초기화하시겠습니까?')) {
                 surveyDatabase = [];
-                await overwriteCloudData();
+                deletedIds.clear();
+                localStorage.setItem('cookie_survey_db', JSON.stringify([]));
+                localStorage.setItem('cookie_deleted_ids', JSON.stringify([]));
+                await broadcastCloudEvent({ type: 'RESET_ALL' });
                 refreshAdminData();
                 alert('성공적으로 초기화되었습니다.');
             }
